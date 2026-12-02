@@ -1,9 +1,10 @@
 import os
 import subprocess
 import sqlite3
-import logging
 import signal
 import json
+import hmac
+import threading
 from datetime import datetime
 from fastapi import FastAPI, BackgroundTasks, HTTPException, Header, Depends, Query
 
@@ -12,11 +13,11 @@ DB_PATH = "/app/data/sync.db"
 API_SECRET = os.getenv("API_SECRET")
 SOURCE_REMOTE = os.getenv("DROPBOX_SOURCE_PATH", "dropbox:sessions") 
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("sync-worker")
-
 app = FastAPI()
 active_process = None
+active_job_id = None
+cancel_event = threading.Event()
+state_lock = threading.Lock()
 
 def get_db():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -68,7 +69,7 @@ def log_job_update(job_id, new_log_line=None, status=None):
     if status:
         updates.append("status = ?")
         params.append(status)
-        if status in ['COMPLETED', 'FAILED', 'CANCELLED']:
+        if status in ['COMPLETED', 'PARTIAL_FAILURE', 'FAILED', 'CANCELLED']:
             updates.append("end_time = ?")
             params.append(datetime.now().isoformat())
     if updates:
@@ -79,7 +80,7 @@ def log_job_update(job_id, new_log_line=None, status=None):
     conn.close()
 
 def run_rclone_sync(job_id, dynamic_token: str = None):
-    global active_process
+    global active_process, active_job_id
     env = os.environ.copy()
     if dynamic_token:
         token_blob = json.dumps({
@@ -90,16 +91,18 @@ def run_rclone_sync(job_id, dynamic_token: str = None):
         env["RCLONE_CONFIG_DROPBOX_TOKEN"] = token_blob
 
     destinations = [
-        os.getenv("WASABI_DEST_PATH", "wasabi:systemconcepts-sessions"),
-        os.getenv("IDRIVE_DEST_PATH", "idrive_e2:systemconcepts-sessions")
+        d for d in (
+            os.getenv("WASABI_DEST_PATH", "wasabi:systemconcepts-sessions"),
+            os.getenv("IDRIVE_DEST_PATH", "idrive_e2:systemconcepts-sessions"),
+        )
+        if d
     ]
     
     try:
+        with state_lock:
+            active_job_id = job_id
         success_count = 0
         for dest in destinations:
-            if not dest: continue
-            log_job_update(job_id, new_log_line=f"--- Starting Sync to {dest} ---")
-            
             cmd = [
                 "rclone", "copy", SOURCE_REMOTE, dest,
                 "--update",
@@ -113,36 +116,61 @@ def run_rclone_sync(job_id, dynamic_token: str = None):
                 "--ignore-checksum",
                 "--no-update-modtime"
             ]
+
+            with state_lock:
+                if cancel_event.is_set():
+                    break
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, 
+                    text=True, bufsize=1, start_new_session=True, env=env
+                )
+                active_process = proc
+
+            log_job_update(job_id, new_log_line=f"--- Starting Sync to {dest} ---")
             
-            active_process = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, 
-                text=True, bufsize=1, start_new_session=True, env=env
-            )
-            
-            for line in active_process.stdout:
+            for line in proc.stdout:
                 clean_line = line.strip()
                 print(clean_line)
                 log_job_update(job_id, new_log_line=clean_line)
                 
-            active_process.wait() # FIXED: Outside the loop
+            proc.wait() # FIXED: Outside the loop
+
+            with state_lock:
+                active_process = None
+
+            if cancel_event.is_set():
+                break
             
-            if active_process.returncode != 0:
-                log_job_update(job_id, new_log_line=f"❌ Error in sync to {dest}. Code: {active_process.returncode}")
+            if proc.returncode != 0:
+                log_job_update(job_id, new_log_line=f"❌ Error in sync to {dest}. Code: {proc.returncode}")
                 continue # FIXED: Try next destination
             
             success_count += 1
             log_job_update(job_id, new_log_line=f"✅ Finished Sync to {dest}")
 
-        final_status = "COMPLETED" if success_count > 0 else "FAILED"
-        log_job_update(job_id, new_log_line=f"Job sequence finished. Successes: {success_count}/{len(destinations)}", status=final_status)
+        if cancel_event.is_set():
+            log_job_update(job_id, new_log_line="Sync cancelled.", status="CANCELLED")
+        else:
+            if not destinations or success_count == 0:
+                final_status = "FAILED"
+            elif success_count < len(destinations):
+                final_status = "PARTIAL_FAILURE"
+            else:
+                final_status = "COMPLETED"
+            log_job_update(job_id, new_log_line=f"Job sequence finished. Successes: {success_count}/{len(destinations)}", status=final_status)
         
     except Exception as e:
         log_job_update(job_id, new_log_line=f"CRITICAL ERROR: {str(e)}", status="FAILED")
     finally:
-        active_process = None
+        with state_lock:
+            active_process = None
+            active_job_id = None
+            cancel_event.clear()
 
 async def verify_secret(x_api_key: str = Header(None)):
-    if x_api_key != API_SECRET:
+    if not API_SECRET:
+        raise HTTPException(status_code=500, detail="Server misconfigured: API_SECRET is not set")
+    if not x_api_key or not hmac.compare_digest(x_api_key.encode("utf-8"), API_SECRET.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Invalid Secret")
 
 @app.on_event("startup")
@@ -155,23 +183,34 @@ def health():
 
 @app.post("/sync", dependencies=[Depends(verify_secret)])
 async def trigger_sync(background_tasks: BackgroundTasks, x_db_token: str = Header(None)):
+    global active_job_id
     conn = get_db()
     active = conn.execute("SELECT id FROM jobs WHERE status = 'RUNNING'").fetchone()
     conn.close()
     if active:
         return {"status": "ignored", "message": "A sync job is already in progress.", "job_id": active['id']}
     job_id = log_job_start()
+    with state_lock:
+        active_job_id = job_id
+        cancel_event.clear()
     background_tasks.add_task(run_rclone_sync, job_id, x_db_token)
     return {"status": "started", "job_id": job_id}
 
 @app.post("/cancel", dependencies=[Depends(verify_secret)])
 async def cancel_sync():
-    global active_process
-    if not active_process: return {"status": "ignored", "message": "No active sync to cancel."}
-    try:
-        os.killpg(os.getpgid(active_process.pid), signal.SIGTERM)
-        return {"status": "success", "message": "Cancellation signal sent."}
-    except Exception as e: return {"status": "error", "message": str(e)}
+    with state_lock:
+        if active_process is None and active_job_id is None:
+            return {"status": "ignored", "message": "No active sync to cancel."}
+        cancel_event.set()
+        proc = active_process
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+    return {"status": "success", "message": "Cancellation signal sent."}
 
 @app.get("/status", dependencies=[Depends(verify_secret)])
 def get_status(history: bool = Query(False)):
